@@ -40,6 +40,7 @@
 
 // --- System includes ------------------------------------------------------
 
+#include <stddef.h>               // offsetof()
 #include <stdio.h>                // ctermid()
 #include <stdlib.h>               // system()
 
@@ -407,6 +408,33 @@ extern char *ctermid_r(char *);
 #  define FSTAT fstat
 #  define STRUCT_STAT struct stat
 #endif
+
+#ifdef HAVE_STATX
+#  pragma weak statx
+/* provide constants introduced later than statx itself */
+#  ifndef STATX_MNT_ID
+#    define STATX_MNT_ID 0x00001000U
+#  endif
+#  ifndef STATX_DIOALIGN
+#    define STATX_DIOALIGN 0x00002000U
+#  endif
+#  ifndef STATX_MNT_ID_UNIQUE
+#    define STATX_MNT_ID_UNIQUE 0x00004000U
+#  endif
+#  ifndef STATX_SUBVOL
+#    define STATX_SUBVOL 0x00008000U
+#  endif
+#  ifndef STATX_WRITE_ATOMIC
+#    define STATX_WRITE_ATOMIC 0x00010000U
+#  endif
+#  ifndef STATX_DIO_READ_ALIGN
+#    define STATX_DIO_READ_ALIGN 0x00020000U
+#  endif
+# define _Py_STATX_KNOWN (STATX_BASIC_STATS | STATX_BTIME | STATX_MNT_ID | \
+                          STATX_DIOALIGN | STATX_MNT_ID_UNIQUE | \
+                          STATX_SUBVOL | STATX_WRITE_ATOMIC | \
+                          STATX_DIO_READ_ALIGN)
+#endif /* HAVE_STATX */
 
 
 #if !defined(EX_OK) && defined(EXIT_SUCCESS)
@@ -1159,6 +1187,9 @@ typedef struct {
 #endif
     newfunc statresult_new_orig;
     PyObject *StatResultType;
+#ifdef HAVE_STATX
+    PyObject *StatxResultType;
+#endif
     PyObject *StatVFSResultType;
     PyObject *TerminalSizeType;
     PyObject *TimesResultType;
@@ -2353,10 +2384,10 @@ static PyStructSequence_Field stat_result_fields[] = {
 #ifdef HAVE_STRUCT_STAT_ST_GEN
     {"st_gen",    "generation number"},
 #endif
-#if defined(HAVE_STRUCT_STAT_ST_BIRTHTIME) || defined(MS_WINDOWS)
+#if defined(HAVE_STRUCT_STAT_ST_BIRTHTIME) || defined(HAVE_STATX) || defined(MS_WINDOWS)
     {"st_birthtime",   "time of creation"},
 #endif
-#ifdef MS_WINDOWS
+#if defined(HAVE_STATX) || defined(MS_WINDOWS)
     {"st_birthtime_ns", "time of creation in nanoseconds"},
 #endif
 #ifdef HAVE_STRUCT_STAT_ST_FILE_ATTRIBUTES
@@ -2401,13 +2432,13 @@ static PyStructSequence_Field stat_result_fields[] = {
 #define ST_GEN_IDX ST_FLAGS_IDX
 #endif
 
-#if defined(HAVE_STRUCT_STAT_ST_BIRTHTIME) || defined(MS_WINDOWS)
+#if defined(HAVE_STRUCT_STAT_ST_BIRTHTIME) || defined(HAVE_STATX) || defined(MS_WINDOWS)
 #define ST_BIRTHTIME_IDX (ST_GEN_IDX+1)
 #else
 #define ST_BIRTHTIME_IDX ST_GEN_IDX
 #endif
 
-#ifdef MS_WINDOWS
+#if defined(HAVE_STATX) || defined(MS_WINDOWS)
 #define ST_BIRTHTIME_NS_IDX (ST_BIRTHTIME_IDX+1)
 #else
 #define ST_BIRTHTIME_NS_IDX ST_BIRTHTIME_IDX
@@ -2539,6 +2570,9 @@ _posix_clear(PyObject *module)
     Py_CLEAR(state->SchedParamType);
 #endif
     Py_CLEAR(state->StatResultType);
+#ifdef HAVE_STATX
+    Py_CLEAR(state->StatxResultType);
+#endif
     Py_CLEAR(state->StatVFSResultType);
     Py_CLEAR(state->TerminalSizeType);
     Py_CLEAR(state->TimesResultType);
@@ -2564,6 +2598,9 @@ _posix_traverse(PyObject *module, visitproc visit, void *arg)
     Py_VISIT(state->SchedParamType);
 #endif
     Py_VISIT(state->StatResultType);
+#ifdef HAVE_STATX
+    Py_VISIT(state->StatxResultType);
+#endif
     Py_VISIT(state->StatVFSResultType);
     Py_VISIT(state->TerminalSizeType);
     Py_VISIT(state->TimesResultType);
@@ -2584,12 +2621,45 @@ _posix_free(void *module)
    _posix_clear((PyObject *)module);
 }
 
+#define SEC_TO_NS (1000000000LL)
+static PyObject *
+nanosecond_timestamp(_posixstate *state, time_t sec, unsigned long nsec) {
+    /* 1677-09-21 00:12:44 to 2262-04-11 23:47:15 UTC inclusive */
+    if ((LLONG_MIN/SEC_TO_NS) <= sec && sec <= (LLONG_MAX/SEC_TO_NS - 1)) {
+        return PyLong_FromLongLong(sec * SEC_TO_NS + nsec);
+    }
+    else {
+        PyObject *s_in_ns = NULL;
+        PyObject *s = _PyLong_FromTime_t(sec);
+        PyObject *ns_fractional = PyLong_FromUnsignedLong(nsec);
+        if (s == NULL || ns_fractional == NULL) {
+            goto exit;
+        }
+
+        s_in_ns = PyNumber_Multiply(s, state->billion);
+        if (s_in_ns == NULL) {
+            goto exit;
+        }
+
+        PyObject *ns_total = PyNumber_Add(s_in_ns, ns_fractional);
+        if (ns_total == NULL) {
+            goto exit;
+        }
+        return ns_total;
+
+    exit:
+        Py_XDECREF(s);
+        Py_XDECREF(ns_fractional);
+        Py_XDECREF(s_in_ns);
+        return NULL;
+    }
+}
+
 static int
 fill_time(_posixstate *state, PyObject *v, int s_index, int f_index,
           int ns_index, time_t sec, unsigned long nsec)
 {
     assert(!PyErr_Occurred());
-#define SEC_TO_NS (1000000000LL)
     assert(nsec < SEC_TO_NS);
 
     if (s_index >= 0) {
@@ -2608,50 +2678,18 @@ fill_time(_posixstate *state, PyObject *v, int s_index, int f_index,
         PyStructSequence_SET_ITEM(v, f_index, float_s);
     }
 
-    int res = -1;
     if (ns_index >= 0) {
-        /* 1677-09-21 00:12:44 to 2262-04-11 23:47:15 UTC inclusive */
-        if ((LLONG_MIN/SEC_TO_NS) <= sec && sec <= (LLONG_MAX/SEC_TO_NS - 1)) {
-            PyObject *ns_total = PyLong_FromLongLong(sec * SEC_TO_NS + nsec);
-            if (ns_total == NULL) {
-                return -1;
-            }
-            PyStructSequence_SET_ITEM(v, ns_index, ns_total);
-            assert(!PyErr_Occurred());
-            res = 0;
+        PyObject *ns_total = nanosecond_timestamp(state, sec, nsec);
+        if (ns_total == NULL) {
+            return -1;
         }
-        else {
-            PyObject *s_in_ns = NULL;
-            PyObject *ns_total = NULL;
-            PyObject *s = _PyLong_FromTime_t(sec);
-            PyObject *ns_fractional = PyLong_FromUnsignedLong(nsec);
-            if (s == NULL || ns_fractional == NULL) {
-                goto exit;
-            }
-
-            s_in_ns = PyNumber_Multiply(s, state->billion);
-            if (s_in_ns == NULL) {
-                goto exit;
-            }
-
-            ns_total = PyNumber_Add(s_in_ns, ns_fractional);
-            if (ns_total == NULL) {
-                goto exit;
-            }
-            PyStructSequence_SET_ITEM(v, ns_index, ns_total);
-            assert(!PyErr_Occurred());
-            res = 0;
-
-        exit:
-            Py_XDECREF(s);
-            Py_XDECREF(ns_fractional);
-            Py_XDECREF(s_in_ns);
-        }
+        PyStructSequence_SET_ITEM(v, ns_index, ns_total);
     }
 
-    return res;
-    #undef SEC_TO_NS
+    assert(!PyErr_Occurred());
+    return 0;
 }
+#undef SEC_TO_NS
 
 #ifdef MS_WINDOWS
 static PyObject*
@@ -2775,6 +2813,15 @@ _pystat_fromstructstat(PyObject *module, STRUCT_STAT *st)
 #endif
       SET_ITEM(ST_BIRTHTIME_IDX, PyFloat_FromDouble(bsec + bnsec * 1e-9));
     }
+#elif defined(HAVE_STATX)
+    /* We were built with statx support, so stat_result.st_birthtime[_ns]
+       exists, but we fell back to stat because statx isn't available at
+       runtime.  structseq members are _Py_T_OBJECT (for which NULL means None,
+       not AttributeError), but user programs assume st_birthtime is not None.
+       When the statx syscall wrapper is available but the syscall itself is
+       not, we end up setting the birthtime to 0, so do that here too. */
+    SET_ITEM(ST_BIRTHTIME_IDX, PyFloat_FromDouble(0.0));
+    SET_ITEM(ST_BIRTHTIME_NS_IDX, _PyLong_GetZero());
 #elif defined(MS_WINDOWS)
     if (fill_time(state, v, -1, ST_BIRTHTIME_IDX, ST_BIRTHTIME_NS_IDX,
                   st->st_birthtime, st->st_birthtime_nsec) < 0) {
@@ -2801,9 +2848,71 @@ _pystat_fromstructstat(PyObject *module, STRUCT_STAT *st)
 error:
     Py_DECREF(v);
     return NULL;
-
-#undef SET_ITEM
 }
+
+#ifdef HAVE_STATX
+static PyObject*
+_pystat_fromstructstatx(PyObject *module, struct statx *st)
+{
+    assert(!PyErr_Occurred());
+
+    _posixstate *state = get_posix_state(module);
+    PyObject *StatResultType = state->StatResultType;
+    PyObject *v = PyStructSequence_New((PyTypeObject *)StatResultType);
+    if (v == NULL) {
+        return NULL;
+    }
+
+    /* Per the comment in /usr/include/linux/stat.h, even if a bit is cleared
+       in stx_mask, the corresponding field is "set to an appropriate
+       fabricated value" or cleared, never left uninitialized. */
+    SET_ITEM(0, PyLong_FromLong((long)st->stx_mode));
+    static_assert(sizeof(unsigned long long) >= sizeof(st->stx_ino),
+                  "stat.st_ino is larger than unsigned long long");
+    SET_ITEM(1, PyLong_FromUnsignedLongLong(st->stx_ino));
+
+    dev_t dev = makedev(st->stx_dev_major, st->stx_dev_minor);
+    SET_ITEM(2, _PyLong_FromDev(dev));
+
+    SET_ITEM(3, PyLong_FromLong((long)st->stx_nlink));
+    SET_ITEM(4, _PyLong_FromUid(st->stx_uid));
+    SET_ITEM(5, _PyLong_FromGid(st->stx_gid));
+    static_assert(sizeof(long long) >= sizeof(st->stx_size),
+                  "stat.st_size is larger than long long");
+    SET_ITEM(6, PyLong_FromLongLong(st->stx_size));
+
+    if (fill_time(state, v, 7, 10, 13, st->stx_atime.tv_sec,
+                  st->stx_atime.tv_nsec) < 0) {
+        goto error;
+    }
+    if (fill_time(state, v, 8, 11, 14, st->stx_mtime.tv_sec,
+                    st->stx_mtime.tv_nsec) < 0) {
+        goto error;
+    }
+    if (fill_time(state, v, 9, 12, 15, st->stx_ctime.tv_sec,
+                    st->stx_ctime.tv_nsec) < 0) {
+        goto error;
+    }
+    if (fill_time(state, v, -1, ST_BIRTHTIME_IDX, ST_BIRTHTIME_NS_IDX,
+                  st->stx_btime.tv_sec, st->stx_btime.tv_nsec) < 0) {
+        goto error;
+    }
+
+    SET_ITEM(ST_BLKSIZE_IDX, PyLong_FromLong((long)st->stx_blksize));
+    SET_ITEM(ST_BLOCKS_IDX, PyLong_FromLong((long)st->stx_blocks));
+
+    dev_t rdev = makedev(st->stx_rdev_major, st->stx_rdev_minor);
+    SET_ITEM(ST_RDEV_IDX, _PyLong_FromDev(rdev));
+
+    assert(!PyErr_Occurred());
+    return v;
+
+error:
+    Py_DECREF(v);
+    return NULL;
+}
+#endif /* HAVE_STATX */
+#undef SET_ITEM
 
 /* POSIX methods */
 
@@ -2828,6 +2937,38 @@ posix_do_stat(PyObject *module, const char *function_name, path_t *path,
         dir_fd_and_fd_invalid("stat", dir_fd, path->fd) ||
         fd_and_follow_symlinks_invalid("stat", path->fd, follow_symlinks))
         return NULL;
+
+#ifdef HAVE_STATX
+    struct statx stx = {};
+    static int statx_works = -1;
+    if (statx != NULL && statx_works != 0) {
+        unsigned int mask = STATX_BASIC_STATS | STATX_BTIME;
+        int flags = AT_NO_AUTOMOUNT;
+        flags |= follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW;
+
+        Py_BEGIN_ALLOW_THREADS
+        if (path->fd != -1) {
+            flags |= AT_EMPTY_PATH;
+            result = statx(path->fd, "", flags, mask, &stx);
+        }
+        else {
+            result = statx(dir_fd, path->narrow, flags, mask, &stx);
+        }
+        Py_END_ALLOW_THREADS
+
+        if (result == -1) {
+            if (statx_works == -1) {
+                statx_works = (errno != ENOSYS);
+            }
+            if (statx_works) {
+                return path_error(path);
+            }
+        }
+        else {
+            return _pystat_fromstructstatx(module, &stx);
+        }
+    }
+#endif /* HAVE_STATX */
 
     Py_BEGIN_ALLOW_THREADS
     if (path->fd != -1)
@@ -3275,6 +3416,322 @@ os_lstat_impl(PyObject *module, path_t *path, int dir_fd)
     int follow_symlinks = 0;
     return posix_do_stat(module, "lstat", path, dir_fd, follow_symlinks);
 }
+
+
+#ifdef HAVE_STATX
+#define STATX_RESULT_CACHE_SLOTS 17
+typedef struct {
+    PyObject_HEAD
+    struct statx stx;
+#if STATX_RESULT_CACHE_SLOTS > 0
+    PyObject *cache[STATX_RESULT_CACHE_SLOTS];
+#endif
+} statx_result;
+
+static PyObject *
+_PyFloat_FromStatxTimestamp(struct statx_timestamp ts) {
+    return PyFloat_FromDouble((double)ts.tv_sec + 1e-9 * ts.tv_nsec);
+}
+
+/* The reserved space in struct statx was originally defined as arrays of u64.
+   Accessing u32 members (or other future non-u64 members) directly by offset
+   would be a strict aliasing violation, so use memcpy. */
+#define DECLARE_UNCACHED_GET(name, type, func) \
+    static PyObject * \
+    statx_result_get_##name(PyObject *op, void *context) { \
+        statx_result *self = (statx_result *) op; \
+        uint16_t offset = (uintptr_t)context; \
+        type val; \
+        memcpy(&val, (void *)self + offset, sizeof(val)); \
+        return func(val); \
+    }
+
+DECLARE_UNCACHED_GET(uid, uint32_t, _PyLong_FromUid)
+DECLARE_UNCACHED_GET(gid, uint32_t, _PyLong_FromGid)
+DECLARE_UNCACHED_GET(sec, struct statx_timestamp, _PyFloat_FromStatxTimestamp)
+/* Don't use these uncached getters directly -- define members instead. */
+DECLARE_UNCACHED_GET(u16, uint16_t, PyLong_FromUInt32)
+DECLARE_UNCACHED_GET(u32, uint32_t, PyLong_FromUInt32)
+DECLARE_UNCACHED_GET(u64, uint64_t, PyLong_FromUInt64)
+#undef DECLARE_UNCACHED_GET
+
+static PyObject *
+statx_result_get_nsec(PyObject *op, void *context) {
+    statx_result *self = (statx_result *) op;
+    uint16_t offset = (uintptr_t)context;
+    struct statx_timestamp val;
+    memcpy(&val, (void *)self + offset, sizeof(val));
+    _posixstate *state = PyType_GetModuleState(Py_TYPE(op));
+    assert(state != NULL);
+    return nanosecond_timestamp(state, val.tv_sec, val.tv_nsec);
+}
+
+static PyObject *
+statx_result_get_dev(PyObject *op, void *context) {
+    statx_result *self = (statx_result *) op;
+    uint16_t offset = (uintptr_t)context;
+    uint32_t major, minor;
+    memcpy(&major, (void *)self + offset, sizeof(major));
+    memcpy(&minor, (void *)self + offset + sizeof(major), sizeof(minor));
+    return _PyLong_FromDev(makedev(major, minor));
+}
+
+#define DECLARE_CACHED_GET(func) \
+    static PyObject * \
+    func##_cached(PyObject *op, void *context) { \
+        statx_result *self = (statx_result *) op; \
+        uint16_t slot = (uintptr_t)context >> 16; \
+        PyObject *cached = FT_ATOMIC_LOAD_PTR(self->cache[slot]); \
+        if (cached != NULL) { \
+            return Py_NewRef(cached); \
+        } \
+        Py_BEGIN_CRITICAL_SECTION(self); \
+        cached = self->cache[slot]; \
+        if (cached == NULL) { \
+            cached = func(op, context); \
+            if (cached != NULL) { \
+                FT_ATOMIC_STORE_PTR(self->cache[slot], cached); \
+            } \
+        } \
+        Py_END_CRITICAL_SECTION(); \
+        return Py_XNewRef(cached); \
+    }
+
+DECLARE_CACHED_GET(statx_result_get_uid)
+DECLARE_CACHED_GET(statx_result_get_gid)
+DECLARE_CACHED_GET(statx_result_get_sec)
+DECLARE_CACHED_GET(statx_result_get_u16)
+DECLARE_CACHED_GET(statx_result_get_u32)
+DECLARE_CACHED_GET(statx_result_get_u64)
+DECLARE_CACHED_GET(statx_result_get_nsec)
+DECLARE_CACHED_GET(statx_result_get_dev)
+#undef DECLARE_CACHED_GET
+
+/* The low 16 bits of the context pointer are the offset from the start of
+   statx_result to the struct statx member; the next 16 bits are the cache
+   index or -1.  The high 32 bits (if present) are unused. */
+#define OFFSET_CACHE_CONTEXT(offset, index) \
+    (void *)((offsetof(statx_result, stx) + offset) | ((size_t)(index) << 16))
+#define OFFSET_CONTEXT(offset) OFFSET_CACHE_CONTEXT(offset, (uint16_t)-1)
+#define MEMBER_CACHE_CONTEXT(name, index) \
+    OFFSET_CACHE_CONTEXT(offsetof(struct statx, stx_##name), index)
+#define MEMBER_CONTEXT(name) MEMBER_CACHE_CONTEXT(name, (uint16_t)-1)
+
+#define G(attr, type, doc, context) \
+    {attr, statx_result_get_##type, NULL, PyDoc_STR(doc), context}
+#define GMC(attr, type, member, index, doc) \
+    G(#attr, type##_cached, doc, MEMBER_CACHE_CONTEXT(member, index))
+#define GM(attr, type, member, doc) \
+    G(#attr, type, doc, MEMBER_CONTEXT(member))
+#define GOC(attr, type, offset, index, doc) \
+    G(#attr, type##_cached, doc, OFFSET_CACHE_CONTEXT(offset, index))
+#define GO(attr, type, offset, doc) \
+    G(#attr, type, doc, OFFSET_CONTEXT(offset))
+
+static PyGetSetDef statx_result_getset[] = {
+    GMC(stx_mask, u32, mask, 0, "member validity mask"),
+    GMC(stx_attributes, u64, attributes, 1, "Linux inode attribute bits"),
+    GMC(st_uid, uid, uid, 2, "user ID of owner"),
+    GMC(st_gid, gid, gid, 3, "group ID of owner"),
+    GMC(st_mode, u16, mode, 4, "protection bits"),
+    GMC(st_ino, u64, ino, 5, "inode"),
+    GMC(st_size, u64, size, 6, "total size, in bytes"),
+    GMC(stx_attributes_mask, u64, attributes_mask, 7,
+        "Linux inode attribute bits supported for this file"),
+    GMC(st_atime, sec, atime, 8, "time of last access"),
+    GMC(st_atime_ns, nsec, atime, 9, "time of last access in nanoseconds"),
+    GMC(st_birthtime, sec, btime, 10, "time of creation"),
+    GMC(st_birthtime_ns, nsec, btime, 11, "time of creation in nanoseconds"),
+    GMC(st_ctime, sec, ctime, 12, "time of last change"),
+    GMC(st_ctime_ns, nsec, ctime, 13, "time of last change in nanoseconds"),
+    GMC(st_mtime, sec, mtime, 14, "time of last modification"),
+    GMC(st_mtime_ns, nsec, mtime, 15,
+        "time of last modification in nanoseconds"),
+    GM(st_rdev, dev, rdev_major, "device type (if inode device)"),
+    GMC(st_dev, dev, dev_major, 16, "device"),
+    {NULL},
+};
+
+#undef GO
+#undef GOC
+#undef GM
+#undef GMC
+#undef G
+#undef MEMBER_CONTEXT
+#undef MEMBER_CACHE_CONTEXT
+#undef OFFSET_CONTEXT
+#undef OFFSET_CACHE_CONTEXT
+
+#define MO(attr, type, offset, doc) \
+    {#attr, type, offsetof(statx_result, stx) + offset, Py_READONLY, PyDoc_STR(doc)}
+#define MM(attr, type, member, doc) \
+    MO(attr, type, offsetof(struct statx, stx_##member), doc)
+
+static PyMemberDef statx_result_members[] = {
+    MM(st_blksize, Py_T_UINT, blksize, "blocksize for filesystem I/O"),
+    MM(st_nlink, Py_T_UINT, nlink, "number of hard links"),
+    MM(st_blocks, Py_T_ULONGLONG, blocks, "number of blocks allocated"),
+    MO(stx_mnt_id, Py_T_ULONGLONG, 144, "mount ID"),
+    MO(stx_dio_mem_align, Py_T_UINT, 152,
+        "direct I/O memory buffer alignment"),
+    MO(stx_dio_offset_align, Py_T_UINT, 156,
+        "direct I/O file offset alignment"),
+    MO(stx_subvol, Py_T_ULONGLONG, 160, "subvolume ID"),
+    MO(stx_atomic_write_unit_min, Py_T_UINT, 168,
+        "minimum size for direct I/O with torn-write protection"),
+    MO(stx_atomic_write_unit_max, Py_T_UINT, 172,
+        "maximum size for direct I/O with torn-write protection"),
+    MO(stx_atomic_write_segments_max, Py_T_UINT, 176,
+        "maximum iovecs for direct I/O with torn-write protection"),
+    MO(stx_dio_read_offset_align, Py_T_UINT, 180,
+        "direct I/O file offset alignment for reads"),
+    MO(stx_atomic_write_unit_max_opt, Py_T_UINT, 184,
+        "maximum optimized size for direct I/O with torn-write protection"),
+    {NULL},
+};
+
+#undef MM
+#undef MO
+
+static int
+statx_result_traverse(PyObject *self, visitproc visit, void *arg) {
+    Py_VISIT(Py_TYPE(self));
+    /* self->cache only points to longs and floats */
+    return 0;
+}
+
+static void
+statx_result_dealloc(PyObject *op) {
+    statx_result *self = (statx_result *) op;
+    PyTypeObject *tp = Py_TYPE(self);
+    PyObject_GC_UnTrack(self);
+#if STATX_RESULT_CACHE_SLOTS > 0
+    for (int i = 0; i < STATX_RESULT_CACHE_SLOTS; ++i) {
+        Py_CLEAR(self->cache[i]);
+    }
+#endif
+    tp->tp_free(self);
+    Py_DECREF(tp);
+}
+
+static PyType_Slot statx_result_slots[] = {
+    {Py_tp_traverse, statx_result_traverse},
+    {Py_tp_dealloc, statx_result_dealloc},
+    {Py_tp_getset, statx_result_getset},
+    {Py_tp_members, statx_result_members},
+    {0, NULL},
+};
+
+static PyType_Spec statx_result_spec = {
+    .name = "statx_result",
+    .basicsize = sizeof(statx_result),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_HAVE_GC |
+             Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = statx_result_slots,
+};
+
+static int
+optional_bool_converter(PyObject *arg, void *addr) {
+    int value;
+    if (arg == Py_None) {
+        value = -1;
+    }
+    else {
+        value = Py_IsTrue(arg);
+        if (value < 0) {
+            return 0;
+        }
+    }
+    *((int *)addr) = value;
+    return 1;
+}
+
+/*[python input]
+class optional_bool_converter(CConverter):
+    type = 'int'
+    converter = 'optional_bool_converter'
+[python start generated code]*/
+/*[python end generated code: output=da39a3ee5e6b4b0d input=47de85b300eeb19e]*/
+
+/*[clinic input]
+
+os.statx
+
+    path : path_t(allow_fd=True)
+        Path to be examined; can be string, bytes, a path-like object or
+        open-file-descriptor int.
+
+    mask: unsigned_int(bitwise=True)
+        A bitmask of STATX_* constants defining the requested information.
+
+    *
+
+    dir_fd : dir_fd = None
+        If not None, it should be a file descriptor open to a directory,
+        and path should be a relative string; path will then be relative to
+        that directory.
+
+    follow_symlinks: bool = True
+        If False, and the last element of the path is a symbolic link,
+        statx will examine the symbolic link itself instead of the file
+        the link points to.
+
+    sync: optional_bool(c_default='-1') = None
+        If True, statx will return up-to-date values, even if doing so is
+        expensive.  If False, statx will return cached values if possible.
+        If None, statx lets the operating system decide.
+
+Perform a statx system call on the given path.
+
+It's an error to use dir_fd or follow_symlinks when specifying path as
+  an open file descriptor.
+
+[clinic start generated code]*/
+
+static PyObject *
+os_statx_impl(PyObject *module, path_t *path, unsigned int mask, int dir_fd,
+              int follow_symlinks, int sync)
+/*[clinic end generated code: output=fe385235585f3d07 input=148c4fce440ca53a]*/
+{
+    if (path_and_dir_fd_invalid("statx", path, dir_fd) ||
+        dir_fd_and_fd_invalid("statx", dir_fd, path->fd) ||
+        fd_and_follow_symlinks_invalid("statx", path->fd, follow_symlinks))
+        return NULL;
+
+    int result;
+    /* Future bits may refer to members beyond the current size of struct
+       statx, so we need to mask them off to prevent memory corruption. */
+    mask &= _Py_STATX_KNOWN;
+    int flags = AT_NO_AUTOMOUNT | (follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW);
+    if (sync != -1) {
+        flags |= sync ? AT_STATX_FORCE_SYNC : AT_STATX_DONT_SYNC;
+    }
+
+    _posixstate *state = get_posix_state(module);
+    PyTypeObject *tp = (PyTypeObject *)state->StatxResultType;
+    statx_result *v = (statx_result *)tp->tp_alloc(tp, 0);
+    if (v == NULL) {
+        return NULL;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (path->fd != -1) {
+        result = statx(path->fd, "", flags | AT_EMPTY_PATH, mask, &v->stx);
+    }
+    else {
+        result = statx(dir_fd, path->narrow, flags, mask, &v->stx);
+    }
+    Py_END_ALLOW_THREADS
+
+    if (result != 0) {
+        Py_DECREF(v);
+        return path_error(path);
+    }
+
+    assert(!PyErr_Occurred());
+    return (PyObject *)v;
+}
+#endif
 
 
 /*[clinic input]
@@ -17023,6 +17480,7 @@ os__emscripten_log_impl(PyObject *module, const char *arg)
 
 static PyMethodDef posix_methods[] = {
     OS_STAT_METHODDEF
+    OS_STATX_METHODDEF
     OS_ACCESS_METHODDEF
     OS_TTYNAME_METHODDEF
     OS_CHDIR_METHODDEF
@@ -17861,6 +18319,30 @@ all_ins(PyObject *m)
 #endif
 #endif  /* HAVE_EVENTFD && EFD_CLOEXEC */
 
+#ifdef HAVE_STATX
+    if (PyModule_AddIntMacro(m, STATX_TYPE)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_MODE)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_NLINK)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_UID)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_GID)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_ATIME)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_MTIME)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_CTIME)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_INO)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_SIZE)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_BLOCKS)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_BASIC_STATS)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_BTIME)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_MNT_ID)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_DIOALIGN)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_MNT_ID_UNIQUE)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_SUBVOL)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_WRITE_ATOMIC)) return -1;
+    if (PyModule_AddIntMacro(m, STATX_DIO_READ_ALIGN)) return -1;
+    /* STATX_ALL intentionally omitted because it is deprecated */
+    /* STATX_ATTR_* constants are in the stat module */
+#endif /* HAVE_STATX */
+
 #if defined(__APPLE__)
     if (PyModule_AddIntConstant(m, "_COPYFILE_DATA", COPYFILE_DATA)) return -1;
     if (PyModule_AddIntConstant(m, "_COPYFILE_STAT", COPYFILE_STAT)) return -1;
@@ -18127,6 +18609,48 @@ posixmodule_exec(PyObject *m)
             return -1;
         }
         if (PyDict_PopString(dct, "preadv", NULL) < 0) {
+            return -1;
+        }
+    }
+#endif
+
+#ifdef HAVE_STATX
+#ifndef NDEBUG
+    /* Verify the cache slot assignment. */
+    size_t used_slots = 0;
+    for (int i = 0; statx_result_getset[i].name != NULL; ++i) {
+        uint16_t slot = (uintptr_t)statx_result_getset[i].closure >> 16;
+        if (slot != (uint16_t)-1) {
+            assert(slot < STATX_RESULT_CACHE_SLOTS);
+            assert((used_slots & (1 << slot)) == 0);
+            used_slots |= 1 << slot;
+        }
+    }
+    assert(used_slots == (1 << STATX_RESULT_CACHE_SLOTS) - 1);
+#endif
+
+    /* We retract os.statx in three cases:
+       - the weakly-linked statx wrapper function is not available (old libc)
+       - the wrapper function fails with EINVAL on sync flags (glibc's
+         emulation of statx via stat fails in this way)
+       - the wrapper function fails with ENOSYS (libc built without fallback
+         running on an old kernel) */
+    struct statx stx;
+    if (statx == NULL
+        || (statx(-1, "/", AT_STATX_DONT_SYNC, 0, &stx) == -1
+            && (errno == EINVAL || errno == ENOSYS))) {
+        PyObject* dct = PyModule_GetDict(m);
+        if (dct == NULL) {
+            return -1;
+        }
+        if (PyDict_PopString(dct, "statx", NULL) < 0) {
+            return -1;
+        }
+    }
+    else {
+        statx_result_spec.name = "os.statx_result";
+        state->StatxResultType = PyType_FromModuleAndSpec(m, &statx_result_spec, NULL);
+        if (PyModule_AddObjectRef(m, "statx_result", state->StatxResultType) < 0) {
             return -1;
         }
     }
