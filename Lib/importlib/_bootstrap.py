@@ -1306,6 +1306,14 @@ def _sanity_check(name, package, level):
 _ERR_MSG_PREFIX = 'No module named '
 
 def _find_and_load_unlocked(name, import_):
+    sys.audit(
+        "import",
+        name,
+        None,
+        getattr(sys, "path"),
+        getattr(sys, "meta_path"),
+        getattr(sys, "path_hooks")
+    )
     path = None
     parent = name.rpartition('.')[0]
     parent_spec = None
